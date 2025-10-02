@@ -1,91 +1,97 @@
 "use client";
 import { useEffect, useRef } from "react";
+import { useRealtimeGame } from "../../hooks/useRealtimeGame";
 
 export default function GameCanvas() {
   const canvasRef = useRef(null);
   const rafRef = useRef(null);
 
+  // 👇 tiempo real: estado y funciones
+  const { connected, meId, world, players, sendInput } = useRealtimeGame("Player");
+
   useEffect(() => {
     const canvas = canvasRef.current;
     const ctx = canvas.getContext("2d", { alpha: false });
 
-    // --- Resize + HiDPI (retina) ---
+    // --- Resize + HiDPI + "encajar mundo" ---
+    let view = { dpr: 1, scale: 1, offX: 0, offY: 0, cssW: 0, cssH: 0 };
+
     function resize() {
       const dpr = window.devicePixelRatio || 1;
       const rect = canvas.getBoundingClientRect();
       canvas.width = Math.round(rect.width * dpr);
       canvas.height = Math.round(rect.height * dpr);
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0); // dibujar en unidades CSS
+
+      // Escala uniforme para encajar el mundo (world.width x world.height)
+      const scale = Math.min(rect.width / world.width, rect.height / world.height);
+      const offX = (rect.width - world.width * scale) / 2;
+      const offY = (rect.height - world.height * scale) / 2;
+
+      view = { dpr, scale, offX, offY, cssW: rect.width, cssH: rect.height };
+      ctx.setTransform(scale * dpr, 0, 0, scale * dpr, offX * dpr, offY * dpr);
+      // A partir de aquí, dibujar en unidades del "mundo" (px del server)
     }
 
     const ro = new ResizeObserver(resize);
     ro.observe(canvas);
     resize();
 
-    // --- Input: teclas presionadas ---
+    // --- Input de teclas → intenciones (ax, ay) ---
     const keys = new Set();
-    const onDown = (e) => keys.add(e.key.toLowerCase());
-    const onUp = (e) => keys.delete(e.key.toLowerCase());
+    const onDown = (e) => { keys.add(e.key.toLowerCase()); sendDir(); };
+    const onUp   = (e) => { keys.delete(e.key.toLowerCase()); sendDir(); };
     window.addEventListener("keydown", onDown);
     window.addEventListener("keyup", onUp);
 
-    // --- Estado mínimo del “juego” ---
-    const player = { x: 80, y: 80, size: 36, speed: 220 }; // px/s
-    let last = performance.now();
-    let fpsAvg = 60;
+    function sendDir() {
+      const ax = (keys.has("d") || keys.has("arrowright") ? 1 : 0) - (keys.has("a") || keys.has("arrowleft") ? 1 : 0);
+      const ay = (keys.has("s") || keys.has("arrowdown") ? 1 : 0) - (keys.has("w") || keys.has("arrowup") ? 1 : 0);
+      sendInput(ax, ay); // ← enviamos al servidor; él decide posiciones
+    }
 
-    // --- Bucle a ~60 FPS (rAF) ---
-    const loop = (now) => {
-      const dt = Math.min(0.05, (now - last) / 1000); // clamp 50ms
-      last = now;
-      fpsAvg = fpsAvg * 0.9 + (1 / dt) * 0.1;
+    // Recalcular transform si cambia el tamaño del mundo (cuando llega welcome)
+    const worldObserver = new MutationObserver(() => resize());
 
-      // Update: WASD / flechas
-      const vx =
-        (keys.has("d") || keys.has("arrowright") ? 1 : 0) -
-        (keys.has("a") || keys.has("arrowleft") ? 1 : 0);
-      const vy =
-        (keys.has("s") || keys.has("arrowdown") ? 1 : 0) -
-        (keys.has("w") || keys.has("arrowup") ? 1 : 0);
+    // --- Loop de render a ~60 FPS ---
+    const loop = () => {
+      // Fondo (dibujamos en coords de mundo gracias a setTransform)
+      ctx.save();
+      ctx.setTransform(view.scale * view.dpr, 0, 0, view.scale * view.dpr, view.offX * view.dpr, view.offY * view.dpr);
+      ctx.clearRect(0, 0, world.width, world.height);
 
-      player.x += vx * player.speed * dt;
-      player.y += vy * player.speed * dt;
-
-      // Limitar a los bordes visibles (en unidades CSS)
-      const rect = canvas.getBoundingClientRect();
-      player.x = Math.max(0, Math.min(rect.width - player.size, player.x));
-      player.y = Math.max(0, Math.min(rect.height - player.size, player.y));
-
-      // Draw
-      ctx.clearRect(0, 0, rect.width, rect.height);
-
-      // Fondo
+      // fondo
       ctx.fillStyle = "#0f172a";
-      ctx.fillRect(0, 0, rect.width, rect.height);
+      ctx.fillRect(0, 0, world.width, world.height);
 
-      // Rejilla suave para referencia
+      // rejilla
       ctx.globalAlpha = 0.12;
       ctx.strokeStyle = "#94a3b8";
-      for (let x = 0; x < rect.width; x += 40) {
-        ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, rect.height); ctx.stroke();
+      for (let x = 0; x < world.width; x += 40) {
+        ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, world.height); ctx.stroke();
       }
-      for (let y = 0; y < rect.height; y += 40) {
-        ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(rect.width, y); ctx.stroke();
+      for (let y = 0; y < world.height; y += 40) {
+        ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(world.width, y); ctx.stroke();
       }
       ctx.globalAlpha = 1;
 
-      // Jugador (cuadrado)
-      ctx.fillStyle = "#38bdf8";
-      ctx.fillRect(player.x, player.y, player.size, player.size);
+      // jugadores
+      for (const p of players) {
+        ctx.fillStyle = p.id === meId ? "#38bdf8" : "#22c55e";
+        const size = p.size ?? 36;
+        ctx.fillRect(p.x, p.y, size, size);
+      }
 
-      // HUD: FPS
+      ctx.restore();
+
+      // HUD (sin transform, en px de pantalla)
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
       ctx.fillStyle = "white";
       ctx.font = "14px system-ui, sans-serif";
-      ctx.fillText(`FPS: ${fpsAvg.toFixed(0)}`, 12, 20);
+      const status = connected ? `WS: connected` : `WS: connecting...`;
+      ctx.fillText(`${status} • players: ${players.length}`, 12, 20);
 
       rafRef.current = requestAnimationFrame(loop);
     };
-
     rafRef.current = requestAnimationFrame(loop);
 
     return () => {
@@ -93,33 +99,22 @@ export default function GameCanvas() {
       window.removeEventListener("keydown", onDown);
       window.removeEventListener("keyup", onUp);
       ro.disconnect();
+      worldObserver.disconnect();
     };
-  }, []);
+  }, [world, players, connected, meId, sendInput]);
 
-  // Tamaño visual controlado por CSS (el buffer se ajusta con ResizeObserver)
-  return (
-    <div
-      style={{
-        width: "100%",
-        maxWidth: 960,
-        margin: "24px auto",
-        aspectRatio: "16 / 9",
-        borderRadius: 12,
-        overflow: "hidden",
-        boxShadow: "0 8px 32px rgba(0,0,0,.25)",
-      }}
-    >
-      <canvas
-        ref={canvasRef}
-        style={{
-          position: "fixed",
-          inset: 0,             // top:0 right:0 bottom:0 left:0
-          width: "100vw",
-          height: "100vh",
-          display: "block",
-          background: "#0f172a",
-        }}
-      />
-    </div>
-  );
+  // Canvas full-width responsive (puedes cambiar a fullscreen si quieres)
+return (
+  <canvas
+    ref={canvasRef}
+    style={{
+      position: "fixed",
+      inset: 0,               // ocupa toda la ventana
+      width: "100vw",
+      height: "100vh",
+      display: "block",
+      background: "#0f172a",
+    }}
+  />
+);
 }
